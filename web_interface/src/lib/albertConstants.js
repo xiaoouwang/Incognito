@@ -19,13 +19,16 @@ export const ALBERT_DOCS_URL = "https://guides.ia.numerique.gouv.fr/albert-api";
 export const ALBERT_KEY_STORAGE_KEY = "incognito-albert-api-key";
 
 /**
- * Fallback chat models when /v1/models is unavailable.
+ * Fallback / always-offered chat models when /v1/models is unavailable or incomplete.
  * Prefer small/non-reasoning aliases for person-graph JSON — gpt-oss-120b /
  * openweight-large can spend minutes on reasoning tokens and return empty content.
+ *
+ * @see https://ia.numerique.gouv.fr/outils-ia/albert-api/modèles/
  */
 export const ALBERT_DEFAULT_MODELS = [
   "openweight-small",
   "openweight-medium",
+  "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
   "albert-small",
   "albert",
 ];

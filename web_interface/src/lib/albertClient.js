@@ -194,21 +194,22 @@ export async function listAlbertChatModels(apiKey) {
     .map((model) => model.id)
     .filter(Boolean);
 
-  if (!chatModels.length) {
-    return [...ALBERT_DEFAULT_MODELS];
-  }
+  // Keep curated defaults selectable even when /v1/models omits them.
+  const merged = new Set([...(chatModels.length ? chatModels : []), ...ALBERT_DEFAULT_MODELS]);
+  const ids = [...merged];
 
   // Prefer compact chat aliases first; keep reasoning giants selectable but last.
   const rank = (id) => {
     const lower = String(id).toLowerCase();
     if (lower === "openweight-small" || lower.includes("ministral")) return 0;
     if (lower === "openweight-medium" || lower.includes("gemma")) return 1;
-    if (lower.startsWith("albert")) return 2;
+    if (lower.includes("mistral-small") || lower.includes("mistralai/mistral-small")) return 2;
+    if (lower.startsWith("albert")) return 3;
     if (isAlbertReasoningModel(lower)) return 9;
     return 5;
   };
 
-  return [...chatModels].sort((left, right) => {
+  return ids.sort((left, right) => {
     const delta = rank(left) - rank(right);
     return delta !== 0 ? delta : String(left).localeCompare(String(right));
   });
