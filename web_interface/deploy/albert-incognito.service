@@ -1,0 +1,19 @@
+[Unit]
+Description=Albert Incognito API (EOSC proxy)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/albert-incognito
+Environment=PORT=3004
+Environment=HOST=127.0.0.1
+Environment=BACKEND=eosc-vm
+EnvironmentFile=-/home/ubuntu/albert-incognito/.env
+ExecStart=/usr/local/bin/node index.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

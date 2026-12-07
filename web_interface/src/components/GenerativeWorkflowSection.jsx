@@ -8,6 +8,7 @@ import PersonGraphCard from "./PersonGraphCard.jsx";
 import PersonGraphExportButton from "./PersonGraphExportButton.jsx";
 import PersonGraphViewButton from "./PersonGraphViewButton.jsx";
 import CategoryReview from "./CategoryReview.jsx";
+import AuditReportWindow from "./AuditReportWindow.jsx";
 import { useUiLocale } from "../context/UiLocaleContext.jsx";
 import { useGeneralizationLadders } from "../hooks/useGeneralizationLadders.js";
 import { useSyncedScroll } from "../hooks/useSyncedScroll.js";
@@ -15,12 +16,15 @@ import {
   ALBERT_GRAPH_SYSTEM_PROMPT,
   buildAlbertGraphUserPrompt,
   entitiesToAlbertCandidates,
+  isAlbertReasoningModel,
   listAlbertChatModels,
   resolveInitialAlbertApiKey,
   runAlbertEntityDetection,
   runAlbertGenerativeAnonymization,
   storeAlbertApiKey,
 } from "../lib/albertClient.js";
+import { createAuditReport } from "../lib/auditReport.js";
+import { yieldToMain } from "../lib/yieldToMain.js";
 import {
   ALBERT_ENTITY_DETECTION_SYSTEM_PROMPT,
   buildAlbertEntityDetectionUserPrompt,
@@ -47,10 +51,12 @@ import {
   ALBERT_MAX_INPUT_CHARS,
   ALBERT_SAMPLE_TEXT,
 } from "../lib/albertConstants.js";
+import { buildGliner2LabelMap } from "../lib/gliner2MultiConstants.js";
 import {
-  GLINER2_MULTI_BASIC_LABEL_MAP,
-  GLINER2_MULTI_DEFAULT_THRESHOLD,
-} from "../lib/gliner2MultiConstants.js";
+  BASIC_NER_ENGINE_PII_ONNX,
+  GLINER2_PII_ONNX_DEFAULT_THRESHOLD,
+} from "../lib/gliner2PiiOnnxConstants.js";
+import { useGliner2DetectWorker } from "../hooks/useGliner2DetectWorker.js";
 import {
   addEntitySpans,
   buildCategoryLabels,
@@ -73,6 +79,7 @@ import {
   getCategoryLabel,
   buildAnonymizedPreviewModel,
   buildPlaceholderHintMap,
+  downloadFile,
   getEntityOccurrenceKey,
   toggleLinkedValueKeys,
 } from "../lib/entityUtils.js";
@@ -81,7 +88,7 @@ import "./generativeWorkflow.css";
 
 /**
  * @param {{ variant?: "basic" | "advanced" }} props
- * basic — local GLiNER2-multi detection, then Albert person graph
+ * basic — local GLiNER2-PII ONNX detection, then Albert person graph
  * advanced — Albert LLM detection (Basic+Advanced labels + NL categories), then Albert person graph
  */
 export default function GenerativeWorkflowSection({ variant = "basic" }) {
@@ -90,6 +97,7 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
   const sourceScrollRef = useRef(null);
   const previewScrollRef = useRef(null);
   const entityMenuRef = useRef(null);
+  const { detectEntities: detectWithGliner2Worker } = useGliner2DetectWorker();
   const [apiKey, setApiKey] = useState(() => resolveInitialAlbertApiKey());
   const [model, setModel] = useState(ALBERT_DEFAULT_MODEL);
   const [models, setModels] = useState(ALBERT_DEFAULT_MODELS);
@@ -122,6 +130,14 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
   const [entityMenu, setEntityMenu] = useState(null);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const [reportOpen, setReportOpen] = useState(false);
+  const [auditReportText, setAuditReportText] = useState("");
+  const [auditReportBusy, setAuditReportBusy] = useState(false);
+  const [graphSystemOverride, setGraphSystemOverride] = useState(null);
+  const [graphUserOverride, setGraphUserOverride] = useState(null);
+  const [detectionSystemOverride, setDetectionSystemOverride] = useState(null);
+  const [detectionUserOverride, setDetectionUserOverride] = useState(null);
+  const runProgressTimerRef = useRef(null);
 
   const charCount = text.length;
   const busy = isDetecting || isRunning;
@@ -133,6 +149,12 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
     [entities, selectedCategories, excludedEntityKeys],
   );
   const canSendToAlbert = Boolean(apiKey.trim() && activeEntities.length > 0 && !busy);
+  const sendDisabledReason = !apiKey.trim()
+    ? t("generativeNeedApiKey")
+    : !activeEntities.length
+      ? t("generativeNeedEntities")
+      : "";
+  const reasoningModelSelected = isAlbertReasoningModel(model);
   const titleKey = isAdvanced ? "generativeAdvancedTitle" : "generativeTitle";
   const eyebrowKey = isAdvanced ? "generativeAdvancedEyebrow" : "generativeEyebrow";
   const stepKeys = isAdvanced
@@ -160,20 +182,30 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
   }, [isAdvanced, text, categoryInstructions, selectedDetectionLabels]);
 
   const graphCandidates = useMemo(
-    () => (isAdvanced ? entitiesToAlbertCandidates(activeEntities) : []),
-    [isAdvanced, activeEntities],
+    () => entitiesToAlbertCandidates(activeEntities),
+    [activeEntities],
   );
 
-  const graphUserPrompt = useMemo(() => {
-    if (!isAdvanced) {
-      return "";
-    }
-    return buildAlbertGraphUserPrompt({
-      sourceText: text.trim(),
-      extraInstructions,
-      candidates: graphCandidates,
-    });
-  }, [isAdvanced, text, extraInstructions, graphCandidates]);
+  const defaultGraphUserPrompt = useMemo(
+    () =>
+      buildAlbertGraphUserPrompt({
+        sourceText: text.trim(),
+        extraInstructions,
+        candidates: graphCandidates,
+      }),
+    [text, extraInstructions, graphCandidates],
+  );
+  const graphSystemPrompt = graphSystemOverride ?? ALBERT_GRAPH_SYSTEM_PROMPT;
+  const graphUserPrompt = graphUserOverride ?? defaultGraphUserPrompt;
+  const graphPromptDirty =
+    graphSystemOverride != null || graphUserOverride != null;
+  const detectionSystemPrompt =
+    detectionSystemOverride ?? ALBERT_ENTITY_DETECTION_SYSTEM_PROMPT;
+  const detectionUserPromptLive = detectionUserPrompt;
+  const effectiveDetectionUserPrompt =
+    detectionUserOverride ?? detectionUserPromptLive;
+  const detectionPromptDirty =
+    detectionSystemOverride != null || detectionUserOverride != null;
 
   // Only sync the main source pane with the preview when showing the relation
   // view. The split preview owns its own left/right sync; wiring both to the
@@ -187,6 +219,15 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
   useEffect(() => {
     storeAlbertApiKey(apiKey.trim());
   }, [apiKey]);
+
+  useEffect(
+    () => () => {
+      if (runProgressTimerRef.current != null) {
+        window.clearInterval(runProgressTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const {
     ladders: generalizationLadders,
@@ -439,21 +480,27 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
           text,
           categoryInstructions,
           labels: detectionLabels,
+          systemPrompt: detectionSystemPrompt,
+          userPrompt: effectiveDetectionUserPrompt,
         });
         normalized = result.entities || [];
         nextCustom = result.customCategories || {};
         detectionModel = result.model || model;
       } else {
-        const { runGliner2MultiDetection } = await import("../lib/gliner2MultiService.js");
-        const result = await runGliner2MultiDetection({
+        const detectionLabels = selectedDetectionLabels.length
+          ? selectedDetectionLabels
+          : GLINER_LABELS;
+        const result = await detectWithGliner2Worker({
+          engine: BASIC_NER_ENGINE_PII_ONNX,
           text,
-          labelMap: GLINER2_MULTI_BASIC_LABEL_MAP,
-          threshold: GLINER2_MULTI_DEFAULT_THRESHOLD,
+          labels: detectionLabels,
+          labelMap: buildGliner2LabelMap(detectionLabels),
+          threshold: GLINER2_PII_ONNX_DEFAULT_THRESHOLD,
           onProgress: (progress) => {
             if (progress?.phase === "download") {
               const pct =
                 typeof progress.percent === "number" ? ` ${Math.round(progress.percent)}%` : "";
-              setStatus(`Downloading GLiNER2-multi (${progress.file || "model"})${pct}…`);
+              setStatus(`Downloading GLiNER2-PII (${progress.file || "model"})${pct}…`);
             }
           },
         });
@@ -489,9 +536,18 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
     }
   }
 
+  function clearRunProgressTimer() {
+    if (runProgressTimerRef.current != null) {
+      window.clearInterval(runProgressTimerRef.current);
+      runProgressTimerRef.current = null;
+    }
+  }
+
   async function runGenerativeAnonymization() {
     if (!canSendToAlbert) {
-      if (!activeEntities.length) {
+      if (!apiKey.trim()) {
+        setStatus(t("generativeNeedApiKey"));
+      } else if (!activeEntities.length) {
         setStatus(t("generativeNeedEntities"));
       }
       return;
@@ -499,9 +555,18 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
 
     setIsRunning(true);
     setError("");
-    setStatus(t("generativeStatusRunning"));
     setEditMenu(null);
     setEntityMenu(null);
+    const startedAt = Date.now();
+    const baseStatus = reasoningModelSelected
+      ? t("generativeStatusRunningReasoning", { model })
+      : t("generativeStatusRunning");
+    setStatus(baseStatus);
+    clearRunProgressTimer();
+    runProgressTimerRef.current = window.setInterval(() => {
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      setStatus(`${baseStatus} (${elapsedSec}s)`);
+    }, 1000);
 
     try {
       const candidates = entitiesToAlbertCandidates(activeEntities);
@@ -511,6 +576,8 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
         text,
         extraInstructions,
         candidates,
+        systemPrompt: graphSystemPrompt,
+        userPrompt: graphUserPrompt,
       });
       setPersons(result.persons || []);
       setGroups(result.groups || []);
@@ -549,7 +616,52 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
       setError(message);
       setStatus(t("generativeStatusFailed"));
     } finally {
+      clearRunProgressTimer();
       setIsRunning(false);
+    }
+  }
+
+  function buildAuditReportSnapshot() {
+    return createAuditReport({
+      text,
+      entities,
+      anonymizedText: previewAnonymizedText || anonymizedText,
+      groupedEntities: sidebarGrouped,
+      selectedCategories,
+      excludedEntityKeys,
+      modelName: usedModel || model || (isAdvanced ? "albert" : "gliner2-pii-onnx"),
+      sourceFile: null,
+      nerBackend: isAdvanced ? "albert" : "gliner2-pii-onnx",
+      batchMode: false,
+      customCategories,
+      categoryMethods,
+      generalizationLadders,
+      persons,
+      surfaceOverrides,
+      distinctOccurrenceKeys,
+      linkedValueKeys,
+    });
+  }
+
+  async function openAuditReport() {
+    if (!entities.length) {
+      return;
+    }
+    setReportOpen(true);
+    setAuditReportBusy(true);
+    setAuditReportText("");
+    setStatus(t("auditBuilding"));
+    try {
+      await yieldToMain();
+      const report = buildAuditReportSnapshot();
+      await yieldToMain();
+      setAuditReportText(report);
+    } catch (caughtError) {
+      setError(caughtError instanceof Error ? caughtError.message : String(caughtError));
+      setStatus(t("generativeStatusFailed"));
+      setReportOpen(false);
+    } finally {
+      setAuditReportBusy(false);
     }
   }
 
@@ -574,6 +686,10 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
     setRemovedEntities([]);
     setDistinctOccurrenceKeys({});
     setLinkedValueKeys({});
+    setGraphSystemOverride(null);
+    setGraphUserOverride(null);
+    setDetectionSystemOverride(null);
+    setDetectionUserOverride(null);
     clearAlbertOutputs();
     setSelectedCategories({});
     setExcludedEntityKeys({});
@@ -606,6 +722,10 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
     setCategoryMethods({});
     setSurfaceOverrides({});
     setAnonymizedTextOverride(null);
+    setGraphSystemOverride(null);
+    setGraphUserOverride(null);
+    setDetectionSystemOverride(null);
+    setDetectionUserOverride(null);
     setIsEditingSource(true);
     setEditMenu(null);
     setEntityMenu(null);
@@ -1258,6 +1378,9 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
             value={models.includes(model) ? model : models[0] || ALBERT_DEFAULT_MODEL}
             disabled={busy || isLoadingModels}
             onChange={(event) => setModel(event.target.value)}
+            title={
+              reasoningModelSelected ? t("generativeModelReasoningHint") : t("generativeModel")
+            }
           >
             {models.map((id) => (
               <option key={id} value={id}>
@@ -1271,7 +1394,15 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
             ? t(isAdvanced ? "generativeAdvancedDetecting" : "generativeDetecting")
             : t(isAdvanced ? "generativeAdvancedDetect" : "generativeDetect")}
         </button>
-        <button type="button" onClick={runGenerativeAnonymization} disabled={!canSendToAlbert}>
+        <button
+          type="button"
+          onClick={() => void runGenerativeAnonymization()}
+          disabled={busy}
+          title={
+            sendDisabledReason ||
+            (reasoningModelSelected ? t("generativeModelReasoningHint") : t("generativeRun"))
+          }
+        >
           {isRunning ? t("generativeRunning") : t("generativeRun")}
         </button>
         <button type="button" className="secondary" onClick={resetSample} disabled={busy}>
@@ -1280,11 +1411,29 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
         <button type="button" className="secondary" onClick={clearAll} disabled={busy}>
           {t("clear")}
         </button>
-        <button type="button" className="secondary" onClick={copyAnonymized} disabled={!anonymizedText}>
+        <button
+          type="button"
+          className="secondary"
+          onClick={copyAnonymized}
+          disabled={!previewAnonymizedText}
+        >
           {t("copyAnonymized")}
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          onClick={() => void openAuditReport()}
+          disabled={!entities.length || auditReportBusy}
+        >
+          {auditReportBusy ? t("auditBuilding") : t("showAuditReport")}
         </button>
         <span className="gen-status">{status}</span>
       </section>
+      {reasoningModelSelected ? (
+        <p className="gen-model-hint" role="note">
+          {t("generativeModelReasoningHint")}
+        </p>
+      ) : null}
 
       {isAdvanced ? (
         <>
@@ -1337,30 +1486,48 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
         />
       </label>
 
-      {isAdvanced ? (
-        <section className="gen-prompt-live" aria-label={t("generativePromptLiveTitle")}>
-          <div className="gen-prompt-live-header">
-            <strong>{t("generativePromptLiveTitle")}</strong>
-            <span>{t("generativePromptLiveHint")}</span>
-          </div>
+      <section className="gen-prompt-live" aria-label={t("generativePromptLiveTitle")}>
+        <div className="gen-prompt-live-header">
+          <strong>{t("generativePromptLiveTitle")}</strong>
+          <span>{t("generativePromptLiveHint")}</span>
+        </div>
+        {isAdvanced ? (
           <AlbertPromptPreview
             title={t("generativePromptDetectionTitle")}
             hint={t("generativePromptDetectionHint")}
-            systemPrompt={ALBERT_ENTITY_DETECTION_SYSTEM_PROMPT}
-            userPrompt={detectionUserPrompt}
+            systemPrompt={detectionSystemPrompt}
+            userPrompt={effectiveDetectionUserPrompt}
+            dirty={detectionPromptDirty}
+            onSystemChange={setDetectionSystemOverride}
+            onUserChange={setDetectionUserOverride}
+            onReset={() => {
+              setDetectionSystemOverride(null);
+              setDetectionUserOverride(null);
+            }}
+            resetLabel={t("generativePromptReset")}
+            editedLabel={t("generativePromptEdited")}
           />
-          <AlbertPromptPreview
-            title={t("generativePromptGraphTitle")}
-            hint={
-              graphCandidates.length
-                ? t("generativePromptGraphHint", { count: graphCandidates.length })
-                : t("generativePromptGraphEmptyHint")
-            }
-            systemPrompt={ALBERT_GRAPH_SYSTEM_PROMPT}
-            userPrompt={graphUserPrompt}
-          />
-        </section>
-      ) : null}
+        ) : null}
+        <AlbertPromptPreview
+          title={t("generativePromptGraphTitle")}
+          hint={
+            graphCandidates.length
+              ? t("generativePromptGraphHint", { count: graphCandidates.length })
+              : t("generativePromptGraphEmptyHint")
+          }
+          systemPrompt={graphSystemPrompt}
+          userPrompt={graphUserPrompt}
+          dirty={graphPromptDirty}
+          onSystemChange={setGraphSystemOverride}
+          onUserChange={setGraphUserOverride}
+          onReset={() => {
+            setGraphSystemOverride(null);
+            setGraphUserOverride(null);
+          }}
+          resetLabel={t("generativePromptReset")}
+          editedLabel={t("generativePromptEdited")}
+        />
+      </section>
 
       {error ? (
         <section className="gen-error">
@@ -1575,6 +1742,34 @@ export default function GenerativeWorkflowSection({ variant = "basic" }) {
           onLinkSameCode={handleLinkSameCode}
           onRemove={handleRemoveEntity}
           onClose={closeEntityMenu}
+        />
+      ) : null}
+
+      {reportOpen ? (
+        <AuditReportWindow
+          report={auditReportText}
+          busy={auditReportBusy}
+          onClose={() => {
+            setReportOpen(false);
+            setAuditReportBusy(false);
+          }}
+          onCopy={() => {
+            if (!auditReportText) {
+              return;
+            }
+            navigator.clipboard.writeText(auditReportText);
+            setStatus(t("generativeStatusCopied"));
+          }}
+          onDownload={() => {
+            if (!auditReportText) {
+              return;
+            }
+            downloadFile(
+              auditReportText,
+              "anonymization-audit-report.md",
+              "text/markdown;charset=utf-8",
+            );
+          }}
         />
       ) : null}
     </section>

@@ -47,7 +47,7 @@ jobs:
         run: npm run build
         working-directory: web_interface
         env:
-          # Optional override; default is ALBERT_CORS_PROXY_BASE_URL in albertConstants.js
+          # Optional override; default is ALBERT_EOSC_PROXY_BASE_URL in albertConstants.js
           VITE_ALBERT_BASE_URL: ${{ vars.VITE_ALBERT_BASE_URL }}
 
       - name: Assemble latest + versioned snapshots

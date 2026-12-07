@@ -1,0 +1,21 @@
+# Append to /etc/caddy/Caddyfile on the EOSC VM (with albert-ocr / translate / whisper).
+# Hostname obtains a Let's Encrypt certificate on `systemctl reload caddy`.
+
+albert-incognito.89.47.191.203.sslip.io {
+	import api_access
+	encode gzip
+	reverse_proxy 127.0.0.1:3004
+	header {
+		Access-Control-Allow-Origin *
+		Access-Control-Allow-Methods "GET, HEAD, POST, OPTIONS"
+		Access-Control-Allow-Headers "Authorization, Content-Type, Accept, X-Albert-Api-Key"
+		Access-Control-Max-Age 86400
+		-Server
+	}
+	@options {
+		method OPTIONS
+	}
+	handle @options {
+		respond 204
+	}
+}

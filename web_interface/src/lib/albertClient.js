@@ -55,7 +55,7 @@ export function getAlbertBaseUrl() {
     }
   }
 
-  // Static hosts (GitHub Pages): browser cannot call Albert directly (no CORS).
+  // Static hosts (GitHub / Huma-Num Pages): EOSC VM proxy (same as OCR/translate).
   return ALBERT_CORS_PROXY_BASE_URL.replace(/\/$/, "");
 }
 
@@ -95,45 +95,96 @@ export function resolveInitialAlbertApiKey() {
   return loadStoredAlbertApiKey();
 }
 
-async function albertFetch(path, { apiKey, method = "GET", body } = {}) {
+/** Wall-clock limit for chat completions (compact ID graph should finish sooner). */
+export const ALBERT_CHAT_TIMEOUT_MS = 120_000;
+
+/**
+ * gpt-oss / openweight-large spend tokens on internal reasoning; without a low
+ * effort setting and a client timeout, graph builds look hung.
+ */
+export function isAlbertReasoningModel(modelId) {
+  const id = String(modelId || "").toLowerCase();
+  return /gpt-oss|openweight-large|reasoning/.test(id);
+}
+
+async function albertFetch(path, { apiKey, method = "GET", body, signal, timeoutMs } = {}) {
   if (!apiKey?.trim()) {
     throw new Error("Missing Albert API key.");
   }
 
-  const response = await fetch(`${getAlbertBaseUrl()}${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${apiKey.trim()}`,
-      ...(body ? { "Content-Type": "application/json" } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  const controller = new AbortController();
+  const externalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", externalAbort, { once: true });
+    }
+  }
 
-  let payload = null;
-  const text = await response.text();
+  const effectiveTimeout =
+    typeof timeoutMs === "number"
+      ? timeoutMs
+      : body
+        ? ALBERT_CHAT_TIMEOUT_MS
+        : 30_000;
+  const timeoutId =
+    effectiveTimeout > 0
+      ? setTimeout(() => controller.abort(), effectiveTimeout)
+      : null;
+
   try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = { raw: text };
-  }
+    const response = await fetch(`${getAlbertBaseUrl()}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${apiKey.trim()}`,
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
 
-  if (!response.ok) {
-    const detail =
-      payload?.detail ||
-      payload?.error?.message ||
-      payload?.message ||
-      `HTTP ${response.status}`;
-    const error = new Error(String(detail));
-    error.status = response.status;
-    error.payload = payload;
+    let payload = null;
+    const text = await response.text();
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = { raw: text };
+    }
+
+    if (!response.ok) {
+      const detail =
+        payload?.detail ||
+        payload?.error?.message ||
+        payload?.message ||
+        `HTTP ${response.status}`;
+      const error = new Error(String(detail));
+      error.status = response.status;
+      error.payload = payload;
+      throw error;
+    }
+
+    return payload;
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      const seconds = Math.round(effectiveTimeout / 1000);
+      throw new Error(
+        `Albert request timed out after ${seconds}s. Prefer openweight-small / ministral for person graphs; gpt-oss-120b is a reasoning model and can exhaust its token budget before returning JSON.`,
+      );
+    }
     throw error;
+  } finally {
+    if (timeoutId != null) {
+      clearTimeout(timeoutId);
+    }
+    if (signal) {
+      signal.removeEventListener("abort", externalAbort);
+    }
   }
-
-  return payload;
 }
 
 export async function listAlbertChatModels(apiKey) {
-  const payload = await albertFetch("/models", { apiKey });
+  const payload = await albertFetch("/models", { apiKey, timeoutMs: 30_000 });
   const models = Array.isArray(payload?.data) ? payload.data : [];
   const chatModels = models
     .filter((model) => {
@@ -143,11 +194,24 @@ export async function listAlbertChatModels(apiKey) {
     .map((model) => model.id)
     .filter(Boolean);
 
-  if (chatModels.length) {
-    return chatModels;
+  if (!chatModels.length) {
+    return [...ALBERT_DEFAULT_MODELS];
   }
 
-  return [...ALBERT_DEFAULT_MODELS];
+  // Prefer compact chat aliases first; keep reasoning giants selectable but last.
+  const rank = (id) => {
+    const lower = String(id).toLowerCase();
+    if (lower === "openweight-small" || lower.includes("ministral")) return 0;
+    if (lower === "openweight-medium" || lower.includes("gemma")) return 1;
+    if (lower.startsWith("albert")) return 2;
+    if (isAlbertReasoningModel(lower)) return 9;
+    return 5;
+  };
+
+  return [...chatModels].sort((left, right) => {
+    const delta = rank(left) - rank(right);
+    return delta !== 0 ? delta : String(left).localeCompare(String(right));
+  });
 }
 
 /** Short attr key → mask type + display label */
@@ -183,10 +247,11 @@ export const REL_META = {
 /**
  * Ultra-compact schema: model returns ONLY candidate IDs (integers).
  * Client already has id → {start,end,text} from extractAlbertCandidates.
+ * Keep the completion tiny — do not ask for rewritten text.
  *
  * {"p":[[4,16,27],[24,57],[43,45],[67]],"x":[[0,"dob",5],[0,"tel",14],[0,"em",15],[1,"tel",26]],"r":[[0,"resp",1],[0,"col",2],[0,"fr",3]],"o":[9,19],"l":[8,13],"d":[1]}
  */
-export const ALBERT_GRAPH_SYSTEM_PROMPT = `Groupe des ids candidats. Aucune chaine du texte. JSON seul.
+export const ALBERT_GRAPH_SYSTEM_PROMPT = `Groupe des ids candidats. JSON compact SEUL (<800 tokens). Aucune chaine du texte, aucun raisonnement visible.
 
 Schema EXACT (x = lignes plates [personne,cle,id], PAS de listes imbriquees):
 {"p":[[4,16,27],[24,57],[43,45],[67]],"x":[[0,"dob",5],[0,"tel",14],[0,"em",15],[1,"tel",26]],"r":[[0,"resp",1],[0,"col",2],[0,"fr",3]],"o":[9],"l":[8],"d":[1]}
@@ -195,7 +260,7 @@ Schema EXACT (x = lignes plates [personne,cle,id], PAS de listes imbriquees):
 - x=UNIQUEMENT [i,"dob"|"yob"|"pob"|"addr"|"addr0"|"tel"|"em"|"id"|"id0"|"iban"|"org"|"job"|"loc"|"room",id]
 - r=UNIQUEMENT [i,"resp"|"col"|"fr"|"of"|"urg"|"bureau"|"col_de",j]
 - o/l/d=ids orgs/lieux/dates
-INTERDIT: texte, offsets, placeholders, x imbrique, relations dans x. Max ~40 lignes x.`;
+INTERDIT: texte, offsets, placeholders, x imbrique, relations dans x, prose. Max ~40 lignes x.`;
 
 /** Same user message sent by `runAlbertGenerativeAnonymization` (for live preview). */
 export function buildAlbertGraphUserPrompt({
@@ -205,7 +270,7 @@ export function buildAlbertGraphUserPrompt({
 }) {
   const candidateList = formatAlbertCandidateList(candidates);
   return [
-    'Reponds avec un OBJET JSON {"p":[[ids...],...],"x":[[i,"tel",id],...],"r":[[i,"resp",j],...],"o":[],"l":[],"d":[]}. Uniquement des ids entiers de Candidats. Aucune chaine du texte.',
+    'JSON compact uniquement (objet {"p","x","r","o","l","d"}). Uniquement des ids entiers de Candidats. Aucune chaine, aucune explication.',
     String(extraInstructions || "").trim()
       ? `Consignes:\n${String(extraInstructions).trim()}`
       : null,
@@ -234,6 +299,29 @@ function messageContentToString(content) {
 
   if (content && typeof content === "object" && typeof content.text === "string") {
     return content.text;
+  }
+
+  return "";
+}
+
+/**
+ * Reasoning models often leave `content` empty/null while the usable JSON sits
+ * in `reasoning_content` / `reasoning`, or only appears after the analysis channel.
+ */
+export function extractAssistantMessageText(choice) {
+  const message = choice?.message || choice?.delta || {};
+  const candidates = [
+    message.content,
+    message.reasoning_content,
+    message.reasoning,
+    message.refusal,
+  ];
+
+  for (const candidate of candidates) {
+    const text = messageContentToString(candidate).trim();
+    if (text) {
+      return text;
+    }
   }
 
   return "";
@@ -284,8 +372,15 @@ function repairTruncatedJson(raw) {
 
 function extractJsonObject(raw, { finishReason } = {}) {
   const asString = messageContentToString(raw);
-  if (!asString.trim()) {
-    throw new Error("Empty model response.");
+    if (!asString.trim()) {
+    if (finishReason === "length") {
+      throw new Error(
+        "Empty model response (finish_reason=length). The person-graph call expects a tiny ID-only JSON; the model used its completion budget on reasoning instead. Retry with openweight-small, or lower reasoning load.",
+      );
+    }
+    throw new Error(
+      "Empty model response. Person-graph output should be compact candidate IDs only — try openweight-small if a reasoning model returned nothing.",
+    );
   }
 
   const cleaned = stripCodeFences(asString);
@@ -937,17 +1032,43 @@ export function groupsToReplacementRows(groupsWithPlaceholders) {
   }));
 }
 
-/** Prefer a high completion ceiling; fall back if the API rejects the value. */
-const MAX_TOKEN_CANDIDATES = [16384, 8192, 4096, 2048];
+/**
+ * Completion budgets by task.
+ *
+ * Person-graph replies are ID-only JSON (typically a few hundred tokens). A
+ * huge max_tokens (e.g. 16k) lets reasoning models (gpt-oss) burn the whole
+ * budget on hidden reasoning and look hung. Keep graph ceilings tight; leave
+ * a little headroom (>1024) for reasoning models on short answers.
+ */
+const GRAPH_MAX_TOKEN_CANDIDATES = [2048, 1536, 1024];
+const DETECTION_MAX_TOKEN_CANDIDATES = [4096, 2048, 1536];
+const GENERALIZE_MAX_TOKEN_CANDIDATES = [2048, 1536, 1024];
+/** @deprecated kept as a safe fallback for callers that omit an override */
+const MAX_TOKEN_CANDIDATES = GRAPH_MAX_TOKEN_CANDIDATES;
 
-async function chatCompletionWithMaxTokens({ apiKey, requestBody, withJsonObject }) {
+async function chatCompletionWithMaxTokens({
+  apiKey,
+  requestBody,
+  withJsonObject,
+  signal,
+  timeoutMs,
+  maxTokenCandidates = MAX_TOKEN_CANDIDATES,
+}) {
   let lastError = null;
+  const modelId = requestBody?.model;
+  const reasoningModel = isAlbertReasoningModel(modelId);
+  const tokenLadder =
+    Array.isArray(maxTokenCandidates) && maxTokenCandidates.length
+      ? maxTokenCandidates
+      : MAX_TOKEN_CANDIDATES;
 
-  for (const maxTokens of MAX_TOKEN_CANDIDATES) {
+  for (const maxTokens of tokenLadder) {
     const body = {
       ...requestBody,
       max_tokens: maxTokens,
       ...(withJsonObject ? { response_format: { type: "json_object" } } : {}),
+      // Top-level reasoning_effort (not chat_template_kwargs) for gpt-oss.
+      ...(reasoningModel ? { reasoning_effort: "low" } : {}),
     };
 
     try {
@@ -955,14 +1076,18 @@ async function chatCompletionWithMaxTokens({ apiKey, requestBody, withJsonObject
         apiKey,
         method: "POST",
         body,
+        signal,
+        timeoutMs,
       });
     } catch (error) {
       lastError = error;
       const message = error instanceof Error ? error.message : String(error);
+      const isTimeout = /timed out/i.test(message);
       const isTokenLimit = /max_tokens|maximum context|context length|too many tokens|completion length/i.test(
         message,
       );
-      if (!isTokenLimit || maxTokens === MAX_TOKEN_CANDIDATES[MAX_TOKEN_CANDIDATES.length - 1]) {
+      // Do not burn another long wait retrying after a wall-clock timeout.
+      if (isTimeout || !isTokenLimit || maxTokens === tokenLadder[tokenLadder.length - 1]) {
         throw error;
       }
     }
@@ -980,18 +1105,26 @@ export async function runAlbertEntityDetection({
   text,
   categoryInstructions = "",
   labels = buildDefaultAlbertDetectionLabels(),
+  systemPrompt = null,
+  userPrompt = null,
 }) {
   const sourceText = assertAlbertDetectionInput(text);
 
   const messages = [
-    { role: "system", content: ALBERT_ENTITY_DETECTION_SYSTEM_PROMPT },
+    {
+      role: "system",
+      content:
+        String(systemPrompt || "").trim() || ALBERT_ENTITY_DETECTION_SYSTEM_PROMPT,
+    },
     {
       role: "user",
-      content: buildAlbertEntityDetectionUserPrompt({
-        sourceText,
-        labels,
-        categoryInstructions,
-      }),
+      content:
+        String(userPrompt || "").trim() ||
+        buildAlbertEntityDetectionUserPrompt({
+          sourceText,
+          labels,
+          categoryInstructions,
+        }),
     },
   ];
 
@@ -1008,6 +1141,7 @@ export async function runAlbertEntityDetection({
       apiKey,
       requestBody,
       withJsonObject: true,
+      maxTokenCandidates: DETECTION_MAX_TOKEN_CANDIDATES,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1018,11 +1152,12 @@ export async function runAlbertEntityDetection({
       apiKey,
       requestBody,
       withJsonObject: false,
+      maxTokenCandidates: DETECTION_MAX_TOKEN_CANDIDATES,
     });
   }
 
   const choice = payload?.choices?.[0];
-  const content = choice?.message?.content;
+  const content = extractAssistantMessageText(choice);
   const finishReason = choice?.finish_reason || choice?.finishReason;
   const parsed = extractJsonObject(content, { finishReason });
   const detections = parseAlbertEntityDetections(parsed);
@@ -1054,6 +1189,8 @@ export async function runAlbertGenerativeAnonymization({
   extraInstructions = "",
   candidates: providedCandidates = null,
   entities = null,
+  systemPrompt = null,
+  userPrompt = null,
 }) {
   const sourceText = text?.trim() || "";
   if (!sourceText) {
@@ -1078,14 +1215,19 @@ export async function runAlbertGenerativeAnonymization({
   }
 
   const messages = [
-    { role: "system", content: ALBERT_GRAPH_SYSTEM_PROMPT },
+    {
+      role: "system",
+      content: String(systemPrompt || "").trim() || ALBERT_GRAPH_SYSTEM_PROMPT,
+    },
     {
       role: "user",
-      content: buildAlbertGraphUserPrompt({
-        sourceText,
-        extraInstructions,
-        candidates,
-      }),
+      content:
+        String(userPrompt || "").trim() ||
+        buildAlbertGraphUserPrompt({
+          sourceText,
+          extraInstructions,
+          candidates,
+        }),
     },
   ];
 
@@ -1096,16 +1238,25 @@ export async function runAlbertGenerativeAnonymization({
     stream: false,
   };
 
+  // Reasoning models (gpt-oss) often stall or return empty content under
+  // response_format=json_object; the prompt already requires a JSON object.
+  // Graph output is ID-only JSON — keep max_tokens tight so reasoning cannot
+  // consume a 16k budget before emitting the small object.
+  const preferJsonObject = !isAlbertReasoningModel(model);
   let payload;
   try {
     payload = await chatCompletionWithMaxTokens({
       apiKey,
       requestBody,
-      withJsonObject: true,
+      withJsonObject: preferJsonObject,
+      maxTokenCandidates: GRAPH_MAX_TOKEN_CANDIDATES,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!/response_format|json_object|unsupported|400|422/i.test(message)) {
+    if (
+      !preferJsonObject ||
+      !/response_format|json_object|unsupported|400|422/i.test(message)
+    ) {
       throw error;
     }
 
@@ -1113,12 +1264,27 @@ export async function runAlbertGenerativeAnonymization({
       apiKey,
       requestBody,
       withJsonObject: false,
+      maxTokenCandidates: GRAPH_MAX_TOKEN_CANDIDATES,
     });
   }
 
-  const choice = payload?.choices?.[0];
-  const content = choice?.message?.content;
-  const finishReason = choice?.finish_reason || choice?.finishReason;
+  let choice = payload?.choices?.[0];
+  let content = extractAssistantMessageText(choice);
+  let finishReason = choice?.finish_reason || choice?.finishReason;
+
+  // One bump if the compact budget was entirely spent on reasoning/truncation.
+  if ((!content.trim() || finishReason === "length") && isAlbertReasoningModel(model)) {
+    payload = await chatCompletionWithMaxTokens({
+      apiKey,
+      requestBody,
+      withJsonObject: false,
+      maxTokenCandidates: [4096, 3072],
+    });
+    choice = payload?.choices?.[0];
+    content = extractAssistantMessageText(choice);
+    finishReason = choice?.finish_reason || choice?.finishReason;
+  }
+
   let parsed = extractJsonObject(content, { finishReason });
   if (Array.isArray(parsed)) {
     parsed = { p: parsed };
@@ -1202,6 +1368,7 @@ export async function runAlbertGeneralizationLadders({
         apiKey,
         requestBody,
         withJsonObject: true,
+        maxTokenCandidates: GENERALIZE_MAX_TOKEN_CANDIDATES,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1212,11 +1379,12 @@ export async function runAlbertGeneralizationLadders({
         apiKey,
         requestBody,
         withJsonObject: false,
+        maxTokenCandidates: GENERALIZE_MAX_TOKEN_CANDIDATES,
       });
     }
 
     const choice = payload?.choices?.[0];
-    const content = choice?.message?.content;
+    const content = extractAssistantMessageText(choice);
     const finishReason = choice?.finish_reason || choice?.finishReason;
     const parsed = extractJsonObject(content, { finishReason });
     Object.assign(merged, parseAlbertGeneralizationLadders(parsed, batch));

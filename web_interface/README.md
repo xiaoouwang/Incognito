@@ -60,7 +60,7 @@ This is an **anonymization assistant**, not a guarantee of full anonymization. A
 
 ### Generative modes
 
-- **Local** / **API-based** tabs — API mode needs an Albert key; production Pages builds use the Cloudflare CORS proxy under [`albert-proxy/`](albert-proxy/)
+- **Local** / **API-based** tabs — API mode needs an Albert key; production Pages builds call the EOSC VM proxy ([`eosc-server/`](eosc-server/), `albert-incognito.*.sslip.io`)
 - Same person-graph review and force-graph overlay as Advanced
 
 ### Shared review & export
@@ -164,7 +164,7 @@ Assembler: [`scripts/assembleVersionedPages.mjs`](scripts/assembleVersionedPages
 - React 19 + Vite
 - GLiNER2 ONNX (multi / PII) + optional ReLex for Advanced
 - `react-force-graph-2d` — person-graph network overlay
-- Albert HTTP API — API-based generative mode (+ Cloudflare Worker proxy for Pages)
+- Albert HTTP API — API-based generative mode (+ EOSC VM proxy for Pages)
 - [mammoth](https://www.npmjs.com/package/mammoth) — `.docx` text extraction
 - JSZip for batch export
 

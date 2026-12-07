@@ -56,7 +56,7 @@ pages:
     - cd web_interface
     - npm ci
     # Optional CI/CD variable VITE_ALBERT_BASE_URL overrides the default
-    # Albert CORS proxy URL baked into the build.
+    # EOSC Albert proxy URL baked into the build (albert-incognito.*.sslip.io).
     - npm run build
     - node scripts/assembleVersionedPages.mjs --dist dist --out ../public --previous ../.previous-pages
     - cd ..
