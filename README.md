@@ -60,7 +60,7 @@ Disponibles dans l'interface web :
 | -------- | ------ |
 | 🌐 App   | React, Vite (`web_interface/`) |
 | 🧠 NER   | GLiNER2 ONNX (multi / PII), ReLex (avancé), ONNX Runtime WASM |
-| 🔗 API   | Albert (mode génératif) via proxy EOSC (`eosc-server/`, `albert-incognito.*.sslip.io`) |
+| 🔗 API   | Albert (mode génératif) via proxy CORS Cloudflare (`albert-proxy/`) ; EOSC prêt (`eosc-server/`) |
 | 📦 Deploy | **GitLab CI Pages** (Huma-Num) · miroir GitHub Actions Pages |
 
 ---
