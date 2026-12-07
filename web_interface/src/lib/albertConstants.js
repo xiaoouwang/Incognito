@@ -3,22 +3,20 @@
 export const ALBERT_API_ORIGIN = "https://albert.api.etalab.gouv.fr";
 
 /**
- * Production CORS proxy for static hosts (GitHub Pages, Huma-Num GitLab Pages).
- * Albert itself does not allow browser cross-origin calls from those origins;
- * local Vite still uses `/albert-api` (see vite.config.js).
- *
- * Default: Cloudflare Worker (live). EOSC VM proxy is ready under eosc-server/
- * once `albert-incognito.*.sslip.io` is deployed — override with
- * VITE_ALBERT_BASE_URL or swap ALBERT_CORS_PROXY_BASE_URL below.
+ * EOSC EU Node proxy for static hosts (GitHub Pages, Huma-Num GitLab Pages).
+ * Same pattern as albert_ocr / albert-translate / albert_whisper: the browser
+ * never calls Albert directly (no CORS). Local Vite still uses `/albert-api`
+ * (see vite.config.js). Server: web_interface/eosc-server/.
  */
 export const ALBERT_EOSC_PROXY_BASE_URL =
   "https://albert-incognito.89.47.191.203.sslip.io/v1";
 
+/** Legacy Cloudflare Worker (kept as optional fallback via VITE_ALBERT_BASE_URL). */
 export const ALBERT_CLOUDFLARE_PROXY_BASE_URL =
   "https://incognito-albert-proxy.singerxo.workers.dev/v1";
 
-/** Active Pages proxy — Cloudflare until the EOSC site is up. */
-export const ALBERT_CORS_PROXY_BASE_URL = ALBERT_CLOUDFLARE_PROXY_BASE_URL;
+/** Active Pages proxy — EOSC VM. */
+export const ALBERT_CORS_PROXY_BASE_URL = ALBERT_EOSC_PROXY_BASE_URL;
 
 export const ALBERT_DOCS_URL = "https://guides.ia.numerique.gouv.fr/albert-api";
 
